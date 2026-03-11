@@ -1,19 +1,21 @@
 /**
  * Polymarket API Proxy - Cloudflare Worker
  * 
- * 用途：代理 Polymarket Gamma API，供腾讯云服务器调用
- * 接口：GET /events?coin=BTC&limit=30
- *       GET /events?coin=ETH&limit=30
+ * 用途：代理 Polymarket Gamma API，供前端直接调用（绕过服务器网络限制）
+ * 接口：GET /events?coin=BTC&limit=50
+ *       GET /events?coin=ETH&limit=50
+ *       GET /events?coin=SOL&limit=50
  * 
- * 部署后 URL 示例：https://polymarket-proxy.your-name.workers.dev/events?coin=BTC
+ * 改进：使用专属 tag_slug 接口（bitcoin/ethereum/solana），数据更完整
  */
 
 const POLYMARKET_API = "https://gamma-api.polymarket.com";
 
-// BTC 和 ETH 关键词
-const COIN_KEYWORDS = {
-  BTC: ["bitcoin", "btc"],
-  ETH: ["ethereum", "eth"],
+// 每个币种对应的 Polymarket tag_slug
+const COIN_TAG_SLUGS = {
+  BTC: "bitcoin",
+  ETH: "ethereum",
+  SOL: "solana",
 };
 
 // 允许调用的来源（你的 haoyouji 服务器域名）
@@ -40,10 +42,10 @@ export default {
     // 路由：GET /events
     if (pathname === "/events" && request.method === "GET") {
       const coin = (url.searchParams.get("coin") || "BTC").toUpperCase();
-      const limit = Math.min(parseInt(url.searchParams.get("limit") || "20"), 50);
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "50"), 100);
 
-      if (coin !== "BTC" && coin !== "ETH") {
-        return jsonResponse({ error: "coin must be BTC or ETH" }, 400);
+      if (!COIN_TAG_SLUGS[coin]) {
+        return jsonResponse({ error: "coin must be BTC, ETH or SOL" }, 400);
       }
 
       try {
@@ -56,26 +58,48 @@ export default {
 
     // 健康检查
     if (pathname === "/" || pathname === "/health") {
-      return jsonResponse({ status: "ok", service: "polymarket-proxy", time: new Date().toISOString() });
+      return jsonResponse({
+        status: "ok",
+        service: "polymarket-proxy",
+        supported_coins: Object.keys(COIN_TAG_SLUGS),
+        time: new Date().toISOString(),
+      });
     }
 
     return jsonResponse({ error: "Not found" }, 404);
   },
 };
 
+// 过滤规则：排除短线方向类和特殊事件类，只保留价格区间类和中长期预测类
+// 排除的关键词（事件标题包含这些词则跳过）
+const EXCLUDE_KEYWORDS = [
+  "up or down",           // 短线涨跌方向（小时级）
+  "nothing ever happens", // 特殊事件
+  "satoshi move",         // 中本聪相关
+  "replace sha-256",      // 技术事件
+  "announce bankruptcy",  // 破产事件
+  "unban bitcoin",        // 政策事件
+  "sells any",            // 机构卖出
+  "which companies",      // 公司破产列表
+];
+
+function shouldIncludeEvent(title) {
+  const lower = (title || "").toLowerCase();
+  return !EXCLUDE_KEYWORDS.some((kw) => lower.includes(kw));
+}
+
 async function fetchPolymarketEvents(coin, limit) {
-  const keywords = COIN_KEYWORDS[coin];
+  const tagSlug = COIN_TAG_SLUGS[coin];
   const results = [];
 
-  // 拉取 crypto 分类下最热门的 50 个活跃事件
+  // 使用专属 tag_slug 接口，直接拉取该币种的所有活跃事件
   const res = await fetch(
-    `${POLYMARKET_API}/events?limit=50&active=true&closed=false&order=volume&ascending=false&tag_slug=crypto`,
+    `${POLYMARKET_API}/events?limit=${limit}&active=true&closed=false&order=volume&ascending=false&tag_slug=${tagSlug}`,
     {
       headers: {
         "User-Agent": "Mozilla/5.0 (compatible; polymarket-proxy/1.0)",
         "Accept": "application/json",
       },
-      // Cloudflare Workers 默认 30s 超时，无需额外设置
     }
   );
 
@@ -86,40 +110,54 @@ async function fetchPolymarketEvents(coin, limit) {
   const data = await res.json();
 
   for (const event of data) {
-    const title = (event.title || "").toLowerCase();
-    const isMatch = keywords.some((kw) => title.includes(kw));
-    if (!isMatch) continue;
+    // 过滤不需要的事件类型
+    if (!shouldIncludeEvent(event.title)) continue;
 
-    for (const market of event.markets || []) {
-      if (market.closed) continue;
+    const markets = event.markets || [];
 
-      // 解析 outcomes 和 outcomePrices（可能是字符串或数组）
-      let outcomes, outcomePrices;
-      try {
-        outcomes = typeof market.outcomes === "string"
-          ? JSON.parse(market.outcomes)
-          : market.outcomes || ["Yes", "No"];
-        outcomePrices = typeof market.outcomePrices === "string"
-          ? JSON.parse(market.outcomePrices)
-          : market.outcomePrices || ["0.5", "0.5"];
-      } catch {
-        outcomes = ["Yes", "No"];
-        outcomePrices = ["0.5", "0.5"];
-      }
-
+    if (markets.length === 0) {
+      // 没有 markets 的事件，直接用事件本身作为一条记录
       results.push({
         polymarketEventId: String(event.id),
-        polymarketMarketId: String(market.id),
+        polymarketMarketId: String(event.id),
         coin,
-        question: market.question || event.title,
-        outcomes,
-        outcomePrices: outcomePrices.map(String),
-        volume: String(market.volume || "0"),
-        endDate: market.endDate || event.endDate || null,
-        imageUrl: market.image || market.icon || null,
+        question: event.title || "",
+        outcomes: ["Yes", "No"],
+        outcomePrices: ["0.5", "0.5"],
+        volume: String(event.volume || "0"),
+        endDate: event.endDate || null,
+        imageUrl: event.image || event.icon || null,
       });
+    } else {
+      for (const market of markets) {
+        if (market.closed) continue;
 
-      if (results.length >= limit) break;
+        // 解析 outcomes 和 outcomePrices（可能是字符串或数组）
+        let outcomes, outcomePrices;
+        try {
+          outcomes = typeof market.outcomes === "string"
+            ? JSON.parse(market.outcomes)
+            : market.outcomes || ["Yes", "No"];
+          outcomePrices = typeof market.outcomePrices === "string"
+            ? JSON.parse(market.outcomePrices)
+            : market.outcomePrices || ["0.5", "0.5"];
+        } catch {
+          outcomes = ["Yes", "No"];
+          outcomePrices = ["0.5", "0.5"];
+        }
+
+        results.push({
+          polymarketEventId: String(event.id),
+          polymarketMarketId: String(market.id),
+          coin,
+          question: market.question || event.title,
+          outcomes,
+          outcomePrices: outcomePrices.map(String),
+          volume: String(market.volume || event.volume || "0"),
+          endDate: market.endDate || event.endDate || null,
+          imageUrl: market.image || market.icon || event.image || event.icon || null,
+        });
+      }
     }
 
     if (results.length >= limit) break;
